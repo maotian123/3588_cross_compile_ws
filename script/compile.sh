@@ -24,7 +24,13 @@ WORKSPACE_DIR="$(dirname "$SCRIPT_DIR")"
 SRC_DIR="$WORKSPACE_DIR/src/loc_map"
 BUILD_DIR="$WORKSPACE_DIR/build"
 INSTALL_DIR="$WORKSPACE_DIR/install"
+HARDENED_RELEASE="${RK3588_HARDENED_RELEASE:-0}"
 TOOLCHAIN_FILE="$WORKSPACE_DIR/cmake/toolchain.cmake"
+case "$HARDENED_RELEASE" in
+    1|true|TRUE|yes|YES|on|ON)
+        TOOLCHAIN_FILE="$WORKSPACE_DIR/cmake/toolchain_clang_hardened.cmake"
+        ;;
+esac
 BUILD_JOBS="${RK3588_BUILD_JOBS:-2}"
 USE_PREBUILT_LOCUTILS="${RK3588_USE_PREBUILT_LOCUTILS:-0}"
 PREBUILT_LOCUTILS_SCRIPT="$WORKSPACE_DIR/script/locutils_prebuilt.sh"
@@ -146,6 +152,21 @@ COMMON_CMAKE_ARGS=(
     -DCMAKE_BUILD_TYPE=Release
     -DBUILD_TESTING=OFF
 )
+
+case "$HARDENED_RELEASE" in
+    1|true|TRUE|yes|YES|on|ON)
+        COMMON_CMAKE_ARGS+=(
+            -DLOC_MAP_HARDENED_RELEASE=ON
+            -DRK3588_HARDEN_ELF_SCRIPT="${RK3588_HARDEN_ELF_SCRIPT:-$WORKSPACE_DIR/script/harden_elf_binary.py}"
+        )
+        if [ -n "${RK3588_OBF_PLUGIN:-}" ]; then
+            COMMON_CMAKE_ARGS+=(-DRK3588_OBF_PLUGIN="$RK3588_OBF_PLUGIN")
+        fi
+        if [ -n "${RK3588_OBF_SEED:-}" ]; then
+            COMMON_CMAKE_ARGS+=(-DRK3588_OBF_SEED="$RK3588_OBF_SEED")
+        fi
+        ;;
+esac
 
 copy_sysroot_runtime_lib() {
     local src="$1"

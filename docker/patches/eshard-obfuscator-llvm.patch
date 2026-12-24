@@ -1,0 +1,907 @@
+diff --git a/Plugin.cpp b/Plugin.cpp
+index 946d489..156e77c 100644
+--- a/Plugin.cpp
++++ b/Plugin.cpp
+@@ -7,7 +7,9 @@
+ #else
+ #include "llvm/Passes/PassPlugin.h"
+ #endif
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/FormatVariadic.h"
++#include "llvm/Support/raw_ostream.h"
+ 
+ #include "bogus/BogusControlFlow.h"
+ #include "flattening/Flattening.h"
+@@ -22,6 +24,29 @@ static const std::string EnvVarPrefix = "LLVM_OBF_";
+ 
+ namespace llvm {
+ 
++cl::opt<bool> ObfEnableStr("obf-str",
++                           cl::desc("Enable string encryption module pass"),
++                           cl::init(false));
++cl::opt<bool> ObfEnableSub("obf-sub",
++                           cl::desc("Enable instruction substitution pass"),
++                           cl::init(false));
++cl::opt<bool> ObfEnableFla("obf-fla",
++                           cl::desc("Enable control-flow flattening pass"),
++                           cl::init(false));
++cl::opt<bool> ObfEnableBcf("obf-bcf",
++                           cl::desc("Enable bogus control flow pass"),
++                           cl::init(false));
++cl::opt<bool> ObfEnableSplit("obf-split",
++                             cl::desc("Enable basic-block split pass"),
++                             cl::init(false));
++cl::opt<std::string> ObfSeedOpt(
++    "obf-seed",
++    cl::desc("Deterministic 16-byte hex PRNG seed for obfuscator"),
++    cl::init(""));
++cl::opt<bool> ObfLogEnabled("obf-log",
++                            cl::desc("Emit per-module obfuscation pass logs"),
++                            cl::init(false));
++
+ StringRef getEnvVar(StringRef const &key) {
+   char const *value = getenv(key.data());
+   return value == NULL ? StringRef() : StringRef(value);
+@@ -64,14 +89,38 @@ void addPassesFromEnvVar(PassManager<T> &M, const StringRef &var) {
+   }
+ }
+ 
+-extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
+-  /* Fixed seed for cryptoutils */
++static void seedPrngIfConfigured() {
++  if (!ObfSeedOpt.empty()) {
++    llvm::cryptoutils->prng_seed(ObfSeedOpt);
++    return;
++  }
+   StringRef seed = getEnvVar(EnvVarPrefix + "SEED");
+   if (!seed.empty()) {
+     llvm::cryptoutils->prng_seed(seed.data());
+   }
++}
++
++namespace {
++struct PassLogBannerPass : public PassInfoMixin<PassLogBannerPass> {
++  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
++    if (ObfLogEnabled) {
++      errs() << "[obf-pass] module=" << M.getName()
++             << " enabled="
++             << (ObfEnableStr ? "str," : "")
++             << (ObfEnableSub ? "sub," : "")
++             << (ObfEnableFla ? "fla," : "")
++             << (ObfEnableBcf ? "bcf," : "")
++             << (ObfEnableSplit ? "split," : "")
++             << "\n";
++    }
++    return PreservedAnalyses::all();
++  }
++};
++} // namespace
++
++extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
++  seedPrngIfConfigured();
+ 
+-  /* Print the seed */
+   if (getEnvVar(EnvVarPrefix + "DEBUG_SEED") == "y") {
+     llvm::cryptoutils->get_uint8_t();
+     const char *used_seed = llvm::cryptoutils->get_seed();
+@@ -82,9 +131,8 @@ extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
+     outs() << "\n";
+   }
+ 
+-  /* Register LLVM passes */
+   return {
+-      LLVM_PLUGIN_API_VERSION, "Obfuscator plugin", "v0.1",
++      LLVM_PLUGIN_API_VERSION, "Obfuscator plugin", "v0.2-rk3588",
+       [](PassBuilder &PB) {
+         PB.registerPipelineParsingCallback(
+             [](StringRef Name, FunctionPassManager &FPM,
+@@ -98,78 +146,79 @@ extern "C" PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK llvmGetPassPluginInfo() {
+               return addPassWithName(MPM, Name);
+             });
+ 
+-        // Add passes that perform peephole optimizations similar to the
+-        // instruction combiner. These passes will be inserted after each
+-        // instance of the instruction combiner pass.
+         PB.registerPeepholeEPCallback(
+-            [](FunctionPassManager &FPM, OptimizationLevel O) {
++            [](FunctionPassManager &FPM, OptimizationLevel) {
+               addPassesFromEnvVar(FPM, EnvVarPrefix + "PEEPHOLE_PASSES");
+             });
+ 
+-        // Add optimization passes after most of the main optimizations, but
+-        // before the last cleanup-ish optimizations.
+         PB.registerScalarOptimizerLateEPCallback(
+-            [](FunctionPassManager &FPM, OptimizationLevel O) {
++            [](FunctionPassManager &FPM, OptimizationLevel) {
+               addPassesFromEnvVar(FPM,
+                                   EnvVarPrefix + "SCALAROPTIMIZERLATE_PASSES");
+             });
+ 
+-        // Add optimization passes before the vectorizer and other highly target
+-        // specific optimization passes are executed.
+         PB.registerVectorizerStartEPCallback(
+-            [](FunctionPassManager &FPM, OptimizationLevel O) {
++            [](FunctionPassManager &FPM, OptimizationLevel) {
+               addPassesFromEnvVar(FPM, EnvVarPrefix + "VECTORIZERSTART_PASSES");
+             });
+ 
+-        // Add optimization once at the start of the pipeline. This does not
+-        // apply to 'backend' compiles (LTO and ThinLTO link-time pipelines).
+         PB.registerPipelineStartEPCallback([&](ModulePassManager &MPM
+ #if LLVM_VERSION_MAJOR >= 12
+                                                ,
+-                                               OptimizationLevel O
++                                               OptimizationLevel
+ #endif
+                                            ) {
+           addPassesFromEnvVar(MPM, EnvVarPrefix + "PIPELINESTART_PASSES");
+         });
+ 
+ #if LLVM_VERSION_MAJOR >= 13
+-        // Add optimization right after passes that do basic simplification of
+-        // the input IR.
+         PB.registerPipelineEarlySimplificationEPCallback(
+-            [](ModulePassManager &MPM, OptimizationLevel O
++            [](ModulePassManager &MPM, OptimizationLevel
+ #if LLVM_VERSION_MAJOR >= 20
+-              ,
+-              ThinOrFullLTOPhase
++               ,
++               ThinOrFullLTOPhase
+ #endif
+-              ) {
++            ) {
+               addPassesFromEnvVar(
+                   MPM, EnvVarPrefix + "PIPELINEEARLYSIMPLIFICATION_PASSES");
+             });
+ #endif
+ 
+-#if LLVM_VERSION_MAJOR >= 11
+-        // Add optimizations at the very end of the function optimization
+-        // pipeline.
+         PB.registerOptimizerLastEPCallback(
+-            [](ModulePassManager &MPM, OptimizationLevel O
++            [](ModulePassManager &MPM, OptimizationLevel
+ #if LLVM_VERSION_MAJOR >= 20
+                ,
+                ThinOrFullLTOPhase
+ #endif
+-              ) {
++            ) {
++              seedPrngIfConfigured();
++              if (ObfLogEnabled &&
++                  (ObfEnableStr || ObfEnableSub || ObfEnableFla ||
++                   ObfEnableBcf || ObfEnableSplit)) {
++                MPM.addPass(PassLogBannerPass());
++              }
++              if (ObfEnableSplit || ObfEnableSub || ObfEnableBcf ||
++                  ObfEnableFla) {
++                FunctionPassManager FPM;
++                if (ObfEnableSplit) {
++                  FPM.addPass(SplitBasicBlockPass());
++                }
++                if (ObfEnableSub) {
++                  FPM.addPass(SubstitutionPass());
++                }
++                if (ObfEnableBcf) {
++                  FPM.addPass(BogusControlFlowPass());
++                }
++                if (ObfEnableFla) {
++                  FPM.addPass(FlatteningObfuscatorPass());
++                }
++                MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
++              }
++              if (ObfEnableStr) {
++                MPM.addPass(StringObfuscatorPass());
++              }
+               addPassesFromEnvVar(MPM, EnvVarPrefix + "OPTIMIZERLASTEP_PASSES");
+             });
+-#else
+-        // Add optimizations at the very end of the function optimization
+-        // pipeline. A key difference between this and the legacy PassManager's
+-        // OptimizerLast callback is that this extension point is not triggered
+-        // at O0. Extensions to the O0 pipeline should append their passes to
+-        // the end of the overall pipeline.
+-        PB.registerOptimizerLastEPCallback(
+-            [](FunctionPassManager &FPM, OptimizationLevel O) {
+-              addPassesFromEnvVar(FPM, EnvVarPrefix + "OPTIMIZERLASTEP_PASSES");
+-            });
+-#endif
+       }};
+ }
+ } // namespace llvm
+diff --git a/bogus/BogusControlFlow.cpp b/bogus/BogusControlFlow.cpp
+index 68c7552..3eef8f3 100644
+--- a/bogus/BogusControlFlow.cpp
++++ b/bogus/BogusControlFlow.cpp
+@@ -180,6 +180,23 @@ void BogusControlFlow::bogus(Function &F) {
+   NumTimesOnFunctions = ObfTimes;
+   int NumObfTimes = ObfTimes;
+ 
++  // Skip functions containing C++ exception handling, indirect branches, or
++  // special linkage/attributes so EH tables and unwind metadata remain intact.
++  if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked)) {
++    return;
++  }
++  for (const BasicBlock &BB : F) {
++    if (BB.isLandingPad() || BB.isEHPad()) {
++      return;
++    }
++    const Instruction *term = BB.getTerminator();
++    if (!term || isa<InvokeInst>(term) || isa<IndirectBrInst>(term) ||
++        isa<CallBrInst>(term) || isa<CatchSwitchInst>(term) ||
++        isa<CatchReturnInst>(term) || isa<CleanupReturnInst>(term)) {
++      return;
++    }
++  }
++
+   // Real begining of the pass
+   // Loop for the number of time we run the pass on the function
+   do {
+@@ -308,7 +325,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
+   // The always true condition. End of the first block
+   Twine *var4 = new Twine("condition");
+   FCmpInst *condition =
+-      new FCmpInst(basicBlock, FCmpInst::FCMP_TRUE, LHS, RHS, *var4);
++      new FCmpInst(*basicBlock, FCmpInst::FCMP_TRUE, LHS, RHS, *var4);
+   DEBUG_WITH_TYPE("gen", errs() << "bcf: Always true condition created\n");
+ 
+   // Jump to the original basic block if the condition is true or
+@@ -344,7 +361,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
+   // We add at the end a new always true condition
+   Twine *var6 = new Twine("condition2");
+   FCmpInst *condition2 =
+-      new FCmpInst(originalBB, CmpInst::FCMP_TRUE, LHS, RHS, *var6);
++      new FCmpInst(*originalBB, CmpInst::FCMP_TRUE, LHS, RHS, *var6);
+   BranchInst::Create(originalBBpart2, alteredBB, (Value *)condition2,
+                      originalBB);
+   DEBUG_WITH_TYPE("gen", errs()
+@@ -587,10 +604,10 @@ bool BogusControlFlow::doF(Module &M) {
+ 
+   GlobalVariable *x =
+       new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false,
+-                         GlobalValue::CommonLinkage, (Constant *)x1, *varX);
++                         GlobalValue::InternalLinkage, (Constant *)x1, *varX);
+   GlobalVariable *y =
+       new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false,
+-                         GlobalValue::CommonLinkage, (Constant *)y1, *varY);
++                         GlobalValue::InternalLinkage, (Constant *)y1, *varY);
+ 
+   std::vector<Instruction *> toEdit, toDelete;
+   BinaryOperator *op, *op1 = NULL;
+@@ -603,9 +620,7 @@ bool BogusControlFlow::doF(Module &M) {
+       Instruction *tbb = fi->getTerminator();
+       if (auto *br = dyn_cast<BranchInst>(tbb)) {
+         if (br->isConditional()) {
+-          FCmpInst *cond = (FCmpInst *)br->getCondition();
+-          unsigned opcode = cond->getOpcode();
+-          if (opcode == Instruction::FCmp) {
++          if (auto *cond = dyn_cast<FCmpInst>(br->getCondition())) {
+             if (cond->getPredicate() == FCmpInst::FCMP_TRUE) {
+               DEBUG_WITH_TYPE("gen",
+                               errs() << "bcf: an always true predicate !\n");
+diff --git a/flattening/Flattening.cpp b/flattening/Flattening.cpp
+index 01a0222..877cc04 100644
+--- a/flattening/Flattening.cpp
++++ b/flattening/Flattening.cpp
+@@ -27,6 +27,8 @@
+ #include "llvm/Transforms/Utils/LowerSwitch.h"
+ 
+ #include "utils/CryptoUtils.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/raw_ostream.h"
+ 
+ #define DEBUG_TYPE "flattening"
+ 
+@@ -37,6 +39,8 @@ STATISTIC(Flattened, "Functions flattened");
+ 
+ namespace llvm {
+ 
++extern cl::opt<bool> ObfLogEnabled;
++
+ bool Flattening::flatten(Function *f) {
+   std::vector<BasicBlock *> origBB;
+   BasicBlock *loopEntry;
+@@ -54,7 +58,10 @@ bool Flattening::flatten(Function *f) {
+   lower->runOnFunction(*f);
+ #endif
+ 
+-  // Save all original BB
++  // Save all original BB; skip functions with C++ EH or indirect branches.
++  if (f->isDeclaration() || f->hasFnAttribute(Attribute::Naked)) {
++    return false;
++  }
+   for (Function::iterator i = f->begin(); i != f->end(); ++i) {
+     BasicBlock *tmp = &*i;
+     if (tmp->isEHPad() || tmp->isLandingPad()) {
+@@ -63,7 +70,10 @@ bool Flattening::flatten(Function *f) {
+     origBB.push_back(tmp);
+ 
+     BasicBlock *bb = &*i;
+-    if (isa<InvokeInst>(bb->getTerminator())) {
++    const Instruction *term = bb->getTerminator();
++    if (!term || isa<InvokeInst>(term) || isa<IndirectBrInst>(term) ||
++        isa<CallBrInst>(term) || isa<CatchSwitchInst>(term) ||
++        isa<CatchReturnInst>(term) || isa<CleanupReturnInst>(term)) {
+       return false;
+     }
+   }
+@@ -93,6 +103,11 @@ bool Flattening::flatten(Function *f) {
+       --i;
+     }
+ 
++    // Never move entry-block allocas out of the entry block into the switch loop.
++    if (isa<AllocaInst>(*i)) {
++      ++i;
++    }
++
+     BasicBlock *tmpBB = insert->splitBasicBlock(i, "first");
+     origBB.insert(origBB.begin(), tmpBB);
+   }
+@@ -232,6 +247,9 @@ bool Flattening::runFlattening(Function &F) {
+   if (toObfuscate(true, tmp, "fla")) {
+     if (flatten(tmp)) {
+       ++Flattened;
++      if (ObfLogEnabled) {
++        errs() << "[obf-pass] func=" << F.getName() << " pass=flattening\n";
++      }
+       return true;
+     }
+   }
+diff --git a/split/SplitBasicBlocks.cpp b/split/SplitBasicBlocks.cpp
+index 5ded046..caf2541 100644
+--- a/split/SplitBasicBlocks.cpp
++++ b/split/SplitBasicBlocks.cpp
+@@ -83,8 +83,16 @@ void SplitBasicBlock::split(Function *f) {
+   std::vector<BasicBlock *> origBB;
+   int splitN = SplitNum;
+ 
+-  // Save all basic blocks
++  // Save all basic blocks; skip functions with C++ EH to preserve unwind tables.
+   for (Function::iterator I = f->begin(), IE = f->end(); I != IE; ++I) {
++    if (I->isEHPad() || I->isLandingPad()) {
++      return;
++    }
++    const Instruction *term = I->getTerminator();
++    if (!term || isa<InvokeInst>(term) || isa<IndirectBrInst>(term) ||
++        isa<CallBrInst>(term)) {
++      return;
++    }
+     origBB.push_back(&*I);
+   }
+ 
+diff --git a/string/CMakeLists.txt b/string/CMakeLists.txt
+index 9025150..5f145ce 100644
+--- a/string/CMakeLists.txt
++++ b/string/CMakeLists.txt
+@@ -1,26 +1 @@
+-find_program(XXD xxd)
+-
+-# If defined, use the target compiler.
+-# For cross-compilation the LLVM-IR generated is still arch specific.
+-if (NOT ${TARGET_C_COMPILER})
+-    set(CLANG ${TARGET_C_COMPILER})
+-else()
+-    set(CLANG "${LLVM_TOOLS_BINARY_DIR}/clang")
+-endif()
+-
+-# Compile the string decode function into IR bitcode and embed it as a c array
+-ADD_CUSTOM_COMMAND(
+-    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/decode.h
+-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/generate_ir_header.sh
+-                ${CLANG} ${XXD}
+-                ${CMAKE_CURRENT_SOURCE_DIR}/decode.c
+-                ${CMAKE_CURRENT_BINARY_DIR} decode.h
+-    DEPENDS decode.c
+-)
+-
+-add_custom_target(generateDecodeIRHeader ALL
+-    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/decode.h
+-)
+-
+-add_dependencies(LLVMObfuscator generateDecodeIRHeader)
+ target_sources(LLVMObfuscator PRIVATE StringObfuscation.cpp)
+diff --git a/string/StringObfuscation.cpp b/string/StringObfuscation.cpp
+index d244866..64acdf0 100644
+--- a/string/StringObfuscation.cpp
++++ b/string/StringObfuscation.cpp
+@@ -1,38 +1,69 @@
+ #include "StringObfuscation.h"
+-#include "string/decode.h"
++#include "utils/CryptoUtils.h"
+ #include "utils/Utils.h"
+-#include "llvm/Analysis/AssumptionCache.h"
+-#include "llvm/Analysis/LazyValueInfo.h"
++
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/PassManager.h"
+-#include "llvm/Passes/PassBuilder.h"
+-#if LLVM_VERSION_MAJOR >= 22
+-#include "llvm/Plugins/PassPlugin.h"
+-#else
+-#include "llvm/Passes/PassPlugin.h"
+-#endif
+-#include "llvm/Transforms/Scalar.h"
+-#include "llvm/Transforms/Utils.h"
+-#include "llvm/Transforms/Utils/Cloning.h"
+-#include <llvm/IRReader/IRReader.h>
+-#include <llvm/Transforms/Utils/ModuleUtils.h>
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/Transforms/Utils/ModuleUtils.h"
+ 
+-#include "utils/CryptoUtils.h"
++#include <cstring>
++#include <vector>
+ 
+-static const unsigned int RandomNameMinSize = 5;
++static const unsigned int RandomNameMinSize = 6;
+ static const unsigned int RandomMaxNameSize = 15;
+ static const char ALPHANUM[] =
+     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+ 
+-using namespace llvm;
+-
+ namespace llvm {
++
++extern cl::opt<bool> ObfLogEnabled;
++
++namespace {
++
++bool shouldSkipGlobalForStringEncryption(const GlobalVariable &gv) {
++  if (!gv.isConstant() || !gv.hasInitializer() || gv.isDeclaration()) {
++    return true;
++  }
++  // Restrict to TU-private/internal globals so Comdat/linkonce_odr globals are
++  // never double-XORed across TUs and exported ABI globals are untouched.
++  if (!(gv.hasPrivateLinkage() || gv.hasInternalLinkage())) {
++    return true;
++  }
++  if (gv.isThreadLocal() || gv.hasComdat()) {
++    return true;
++  }
++  StringRef name = gv.getName();
++  if (name.starts_with("_ZTS") || name.starts_with("_ZTI") ||
++      name.starts_with(".L_ZTS") || name.starts_with("llvm.") ||
++      name.contains("_ZTS") || name.contains("_ZTI")) {
++    return true;
++  }
++  if (gv.hasSection()) {
++    StringRef sec = gv.getSection();
++    if (!sec.empty() && !sec.starts_with(".rodata")) {
++      return true;
++    }
++  }
++  return false;
++}
++
++uint8_t nextNonZeroKey() {
++  return static_cast<uint8_t>((cryptoutils->get_uint8_t() % 255) + 1);
++}
++
++} // namespace
++
+ ConstantDataArray *StringObfuscatorPass::encodeStringDataArray(LLVMContext &ctx,
+                                                                const char *str,
+                                                                size_t size,
+                                                                uint8_t key) {
+-  // Check this is a valid string (not containing zeros)
++  if (size <= 1) {
++    return nullptr;
++  }
+   if (str[size - 1] == '\0') {
+     if (strnlen(str, size) != size - 1)
+       return nullptr;
+@@ -41,17 +72,13 @@ ConstantDataArray *StringObfuscatorPass::encodeStringDataArray(LLVMContext &ctx,
+       return nullptr;
+   }
+ 
+-  // Encode the data
+-  char *encodedStr = (char *)malloc(size);
+-  for (unsigned int i = 0; i < size; i++) {
+-    encodedStr[i] = str[i] ^ key;
++  std::vector<char> encodedStr(size);
++  for (size_t i = 0; i < size; ++i) {
++    encodedStr[i] = static_cast<char>(static_cast<uint8_t>(str[i]) ^ key);
+   }
+ 
+-  // Update the value
+-  auto encodedRef = StringRef(encodedStr, size);
+-
+-  // Return a new ConstantDataArray
+-  return static_cast<ConstantDataArray *>(
++  StringRef encodedRef(encodedStr.data(), encodedStr.size());
++  return cast<ConstantDataArray>(
+       ConstantDataArray::getString(ctx, encodedRef, false));
+ }
+ 
+@@ -60,15 +87,18 @@ void StringObfuscatorPass::encodeGlobalString(LLVMContext &ctx,
+                                               ConstantDataArray *array) {
+   StringRef ref = array->getAsString();
+   const char *str = ref.data();
+-  const unsigned int size = ref.size();
++  const size_t size = ref.size();
+ 
+-  uint8_t key = cryptoutils->get_uint8_t();
+-  auto encodedArray = encodeStringDataArray(ctx, str, size, key);
++  uint8_t key = nextNonZeroKey();
++  auto *encodedArray = encodeStringDataArray(ctx, str, size, key);
+   if (encodedArray != nullptr) {
+     gv->setInitializer(encodedArray);
+     gv->setConstant(false);
+-    this->globalStrings.push_back(
+-        GlobalStringVariable(gv, size, 0, false, key));
++    gv->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
++    if (gv->hasSection() && gv->getSection().starts_with(".rodata")) {
++      gv->setSection("");
++    }
++    this->globalStrings.emplace_back(gv, size, 0, false, key);
+   }
+ }
+ 
+@@ -77,17 +107,28 @@ void StringObfuscatorPass::encodeStructString(LLVMContext &ctx,
+                                               ConstantStruct *cs,
+                                               ConstantDataArray *array,
+                                               unsigned int index) {
++  // Never mutate a uniqued ConstantStruct in place (setOperand corrupts other
++  // GlobalVariables sharing the same ConstantStruct). Build a new ConstantStruct.
++  SmallVector<Constant *, 8> newOps;
++  newOps.reserve(cs->getNumOperands());
++  for (unsigned int i = 0; i < cs->getNumOperands(); ++i) {
++    newOps.push_back(cs->getOperand(i));
++  }
++
+   StringRef ref = array->getAsString();
+   const char *str = ref.data();
+-  const unsigned int size = ref.size();
+-
+-  uint8_t key = llvm::cryptoutils->get_uint8_t();
+-  auto encodedArray = encodeStringDataArray(ctx, str, size, key);
++  const size_t size = ref.size();
++  uint8_t key = nextNonZeroKey();
++  auto *encodedArray = encodeStringDataArray(ctx, str, size, key);
+   if (encodedArray != nullptr) {
+-    cs->setOperand(index, encodedArray);
++    newOps[index] = encodedArray;
++    gv->setInitializer(ConstantStruct::get(cs->getType(), newOps));
+     gv->setConstant(false);
+-    this->globalStrings.push_back(
+-        GlobalStringVariable(gv, size, index, true, key));
++    gv->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
++    if (gv->hasSection() && gv->getSection().starts_with(".rodata")) {
++      gv->setSection("");
++    }
++    this->globalStrings.emplace_back(gv, size, index, true, key);
+   }
+ }
+ 
+@@ -95,37 +136,48 @@ StringObfuscatorPass::StringObfuscatorPass() {}
+ 
+ bool StringObfuscatorPass::encodeAllStrings(Module &M) {
+   auto &ctx = M.getContext();
++  this->globalStrings.clear();
+ 
+-  // For each global variable
+   for (GlobalVariable &gv : M.globals()) {
+-    if (!gv.isConstant()                         // constant
+-        || !gv.hasInitializer()                  // unitialized
+-        || gv.hasExternalLinkage()               // external
+-        || gv.getSection() == "llvm.metadata") { // Intrinsic Global Variables
+-      //|| gv.getSection().find("__objc_methname") != string::npos) { // TODO :
+-      // is this necessary ?
++    if (shouldSkipGlobalForStringEncryption(gv)) {
+       continue;
+     }
+ 
+-    // Get the variable value
+     Constant *initializer = gv.getInitializer();
+-
+-    // Encode the value and update the variable
+-    if (isa<ConstantDataArray>(initializer)) { // Global variable
+-      auto array = cast<ConstantDataArray>(initializer);
++    if (auto *array = dyn_cast<ConstantDataArray>(initializer)) {
+       if (array->isCString()) {
+         encodeGlobalString(ctx, &gv, array);
+       }
+-    } else if (isa<ConstantStruct>(initializer)) { // Variable in a struct
+-      auto cs = cast<ConstantStruct>(initializer);
+-      for (unsigned int i = 0; i < initializer->getNumOperands(); i++) {
+-        auto operand = cs->getOperand(i);
+-        if (isa<ConstantDataArray>(operand)) {
+-          auto array = cast<ConstantDataArray>(operand);
++    } else if (auto *cs = dyn_cast<ConstantStruct>(initializer)) {
++      // Build a brand-new ConstantStruct per GlobalVariable so uniqued
++      // ConstantStruct instances shared across globals are never mutated in place.
++      SmallVector<Constant *, 8> newOps;
++      newOps.reserve(cs->getNumOperands());
++      bool modified = false;
++      for (unsigned int i = 0; i < cs->getNumOperands(); ++i) {
++        Constant *op = cs->getOperand(i);
++        if (auto *array = dyn_cast<ConstantDataArray>(op)) {
+           if (array->isCString()) {
+-            encodeStructString(ctx, &gv, cs, array, i);
++            StringRef ref = array->getAsString();
++            uint8_t key = nextNonZeroKey();
++            if (auto *encodedArray =
++                    encodeStringDataArray(ctx, ref.data(), ref.size(), key)) {
++              newOps.push_back(encodedArray);
++              this->globalStrings.emplace_back(&gv, ref.size(), i, true, key);
++              modified = true;
++              continue;
++            }
+           }
+         }
++        newOps.push_back(op);
++      }
++      if (modified) {
++        gv.setInitializer(ConstantStruct::get(cs->getType(), newOps));
++        gv.setConstant(false);
++        gv.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
++        if (gv.hasSection() && gv.getSection().starts_with(".rodata")) {
++          gv.setSection("");
++        }
+       }
+     }
+   }
+@@ -134,123 +186,142 @@ bool StringObfuscatorPass::encodeAllStrings(Module &M) {
+ }
+ 
+ std::string StringObfuscatorPass::generateRandomName() {
+-  std::string name = "";
+-  auto charsetSize = strlen(ALPHANUM) - 1;
+-
+-  auto size =
+-      MIN(cryptoutils->get_uint8_t() + RandomNameMinSize, RandomMaxNameSize);
+-  for (unsigned int i = 0; i < size; i++) {
+-    auto index = cryptoutils->get_range(charsetSize);
+-    name += ALPHANUM[index];
++  std::string name = "__obf_";
++  const auto charsetSize = static_cast<uint32_t>(strlen(ALPHANUM));
++  const auto size =
++      RandomNameMinSize +
++      cryptoutils->get_range(RandomMaxNameSize - RandomNameMinSize + 1);
++  for (unsigned int i = 0; i < size; ++i) {
++    name += ALPHANUM[cryptoutils->get_range(charsetSize)];
+   }
+-
+   return name;
+ }
+ 
+ Function *StringObfuscatorPass::addDecodeFunction(Module &M) {
+   auto &ctx = M.getContext();
++  Type *voidTy = Type::getVoidTy(ctx);
++  Type *i8Ty = Type::getInt8Ty(ctx);
++  Type *i32Ty = Type::getInt32Ty(ctx);
++  Type *ptrTy = PointerType::getUnqual(ctx);
++
++  // Emit target-independent IR directly (no host-triple bitcode embedding)
++  // with internal linkage so the helper never appears in .dynsym.
++  FunctionType *fnTy = FunctionType::get(voidTy, {ptrTy, i32Ty, i8Ty}, false);
++  Function *fn = Function::Create(fnTy, GlobalValue::InternalLinkage,
++                                  generateRandomName(), &M);
++  fn->setCallingConv(CallingConv::C);
++  fn->addFnAttr(Attribute::NoInline);
++  fn->addFnAttr(Attribute::NoUnwind);
++
++  auto argIt = fn->arg_begin();
++  Argument *strArg = &*argIt++;
++  Argument *lenArg = &*argIt++;
++  Argument *keyArg = &*argIt++;
++
++  BasicBlock *entryBB = BasicBlock::Create(ctx, "entry", fn);
++  BasicBlock *condBB = BasicBlock::Create(ctx, "cond", fn);
++  BasicBlock *bodyBB = BasicBlock::Create(ctx, "body", fn);
++  BasicBlock *exitBB = BasicBlock::Create(ctx, "exit", fn);
++
++  IRBuilder<> builder(entryBB);
++  Value *idxAlloca = builder.CreateAlloca(i32Ty);
++  builder.CreateStore(ConstantInt::get(i32Ty, 0), idxAlloca);
++  builder.CreateBr(condBB);
++
++  builder.SetInsertPoint(condBB);
++  Value *curIdx = builder.CreateLoad(i32Ty, idxAlloca);
++  Value *cmp = builder.CreateICmpSLT(curIdx, lenArg);
++  builder.CreateCondBr(cmp, bodyBB, exitBB);
++
++  builder.SetInsertPoint(bodyBB);
++  Value *elemPtr = builder.CreateInBoundsGEP(i8Ty, strArg, curIdx);
++  Value *curByte = builder.CreateLoad(i8Ty, elemPtr);
++  Value *decByte = builder.CreateXor(curByte, keyArg);
++  builder.CreateStore(decByte, elemPtr);
++  Value *nextIdx = builder.CreateAdd(curIdx, ConstantInt::get(i32Ty, 1));
++  builder.CreateStore(nextIdx, idxAlloca);
++  builder.CreateBr(condBB);
++
++  builder.SetInsertPoint(exitBB);
++  builder.CreateRetVoid();
+ 
+-  // Parse the bitcode from the header (creates a new module which contains
+-  // the decode function)
+-  SMDiagnostic err;
+-  auto buf = MemoryBuffer::getMemBuffer(
+-      StringRef(reinterpret_cast<const char *>(decode_c_bc), decode_c_bc_len),
+-      "", false);
+-  std::unique_ptr<Module> decodeModule =
+-      parseIR(buf->getMemBufferRef(), err, ctx);
+-  Function *loadedFunction = decodeModule->getFunction("decodeString");
+-
+-  // Declare the decode function in M with the same signature as the loaded
+-  // function
+-  auto functionName = generateRandomName();
+-  M.getOrInsertFunction(functionName, loadedFunction->getFunctionType());
+-  Function *declaredFunction = M.getFunction(functionName);
+-
+-  // Map the declared and loaded functions arguments
+-  ValueToValueMapTy vmap;
+-  auto larg = loadedFunction->arg_begin();
+-  for (auto darg = declaredFunction->arg_begin();
+-       darg != declaredFunction->arg_end(); darg++) {
+-    vmap[&*larg] = &*darg;
+-    larg++;
+-  }
+-
+-  // Copy the loaded function into the empty declared function (in the proper
+-  // module)
+-  SmallVector<ReturnInst *, 8> returns;
+-  ClonedCodeInfo codeInfo;
+-  CloneFunctionInto(declaredFunction, loadedFunction, vmap,
+-#if LLVM_VERSION_MAJOR < 13
+-                    true,
+-#else
+-                    CloneFunctionChangeType::DifferentModule,
+-#endif
+-                    returns, "", &codeInfo);
+-
+-  return declaredFunction;
++  return fn;
+ }
+ 
+ void StringObfuscatorPass::addDecodeAllStringsFunction(
+     Module &M, Function *decodeFunction) {
+   auto &ctx = M.getContext();
++  Type *i8Ty = Type::getInt8Ty(ctx);
+ 
+-  FunctionCallee callee =
+-      M.getOrInsertFunction(generateRandomName(), Type::getVoidTy(ctx));
+-  Function *decodeAllStrings = cast<Function>(callee.getCallee());
++  // Per-TU idempotency guard so accidental re-entry cannot double-XOR strings.
++  auto *guardGV = new GlobalVariable(
++      M, i8Ty, /*isConstant=*/false, GlobalValue::InternalLinkage,
++      ConstantInt::get(i8Ty, 0), generateRandomName());
++  guardGV->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+ 
++  FunctionType *fnTy = FunctionType::get(Type::getVoidTy(ctx), false);
++  Function *decodeAllStrings = Function::Create(
++      fnTy, GlobalValue::InternalLinkage, generateRandomName(), &M);
+   decodeAllStrings->setCallingConv(CallingConv::C);
++  decodeAllStrings->addFnAttr(Attribute::NoUnwind);
+ 
++  BasicBlock *entryBlock =
++      BasicBlock::Create(ctx, "entryBlock", decodeAllStrings);
+   BasicBlock *decodeBlock =
+       BasicBlock::Create(ctx, "decodeBlock", decodeAllStrings);
++  BasicBlock *exitBlock =
++      BasicBlock::Create(ctx, "exitBlock", decodeAllStrings);
++
++  IRBuilder<> entryBuilder(entryBlock);
++  Value *alreadyDone = entryBuilder.CreateLoad(i8Ty, guardGV);
++  Value *isDone = entryBuilder.CreateICmpNE(alreadyDone, ConstantInt::get(i8Ty, 0));
++  entryBuilder.CreateCondBr(isDone, exitBlock, decodeBlock);
+ 
+-  // Insert function calls to decodeFunction to decrypt each encrypted string
+-  // in the main
+   IRBuilder<> builder(decodeBlock);
+-  for (auto str : this->globalStrings) {
++  builder.CreateStore(ConstantInt::get(i8Ty, 1), guardGV);
++  for (const auto &str : this->globalStrings) {
+     Value *array = str.var;
+-
+-    // If this is a struct we need to get a pointer to the array
+-    // at the field index
+     if (str.isStruct) {
+-      array = builder.CreateStructGEP(
+-          str.var->getValueType(), str.var, str.index);
++      array = builder.CreateStructGEP(str.var->getValueType(), str.var,
++                                      str.index);
+     }
+ 
+-    // Get a pointer to the first element of the array (start of the string).
+-    // Use the actual array type [size x i8] as the GEP element type, not the
+-    // pointer type returned by getType() (which is opaque ptr in LLVM >= 15).
+-    auto arrayType = ArrayType::get(Type::getInt8Ty(ctx), str.size);
+-    auto ptr = builder.CreateConstInBoundsGEP2_32(
+-        arrayType, array, 0, 0);
+-
+-    // Get the size of the string
+-    auto size = ConstantInt::get(IntegerType::getInt32Ty(ctx), str.size);
+-
+-    auto key = ConstantInt::get(IntegerType::getInt8Ty(ctx), str.key);
+-
+-    // Call the decode function
++    auto *arrayType = ArrayType::get(i8Ty, str.size);
++    Value *ptr = builder.CreateConstInBoundsGEP2_32(arrayType, array, 0, 0);
++    Value *size = ConstantInt::get(Type::getInt32Ty(ctx), str.size);
++    Value *key = ConstantInt::get(i8Ty, str.key);
+     builder.CreateCall(decodeFunction, {ptr, size, key});
+   }
++  builder.CreateBr(exitBlock);
+ 
+-  builder.CreateRetVoid();
++  IRBuilder<> exitBuilder(exitBlock);
++  exitBuilder.CreateRetVoid();
+ 
+-  // Add the function to global constructors
+-  llvm::appendToGlobalCtors(M, decodeAllStrings, 0);
++  // Priority 101 runs BEFORE all default C++ static initializers (65535)
++  // while staying outside the compiler/libc-reserved [0, 100] range.
++  llvm::appendToGlobalCtors(M, decodeAllStrings, 101);
+ }
+ 
+ PreservedAnalyses StringObfuscatorPass::run(Module &M,
+                                             ModuleAnalysisManager &MAM) {
+-  // Encode all the global strings
+   if (!encodeAllStrings(M)) {
++    if (ObfLogEnabled) {
++      errs() << "[obf-pass] module=" << M.getName()
++             << " pass=string-encryption encrypted=0\n";
++    }
+     return PreservedAnalyses::all();
+   }
+ 
+-  // Insert a function to decode a string
+   Function *decodeFunction = addDecodeFunction(M);
+-
+-  // Insert a function decoding all the strings in global constructors
+   addDecodeAllStringsFunction(M, decodeFunction);
+ 
++  if (ObfLogEnabled) {
++    errs() << "[obf-pass] module=" << M.getName()
++           << " pass=string-encryption encrypted=" << this->globalStrings.size()
++           << " ctor_priority=101\n";
++  }
++
+   return PreservedAnalyses::none();
+ }
++
+ } // namespace llvm
+diff --git a/substitution/Substitution.cpp b/substitution/Substitution.cpp
+index d9e98f1..e3e99cb 100644
+--- a/substitution/Substitution.cpp
++++ b/substitution/Substitution.cpp
+@@ -24,6 +24,8 @@
+ 
+ namespace llvm {
+ 
++extern cl::opt<bool> ObfLogEnabled;
++
+ #define DEBUG_TYPE "substitution"
+ 
+ static cl::opt<int>
+@@ -110,6 +112,9 @@ bool Substitution::runSubstitution(Function &F) {
+   // Do we obfuscate
+   if (toObfuscate(flag, tmp, "sub")) {
+     substitute(tmp);
++    if (ObfLogEnabled) {
++      errs() << "[obf-pass] func=" << F.getName() << " pass=substitution\n";
++    }
+     return true;
+   }
+ 
+diff --git a/utils/Utils.cpp b/utils/Utils.cpp
+index 38e68af..72c0ffe 100644
+--- a/utils/Utils.cpp
++++ b/utils/Utils.cpp
+@@ -50,7 +50,11 @@ void fixStack(Function *f) {
+     }
+ 
+     for (unsigned int i = 0; i != tmpPhi.size(); ++i) {
++      #if LLVM_VERSION_MAJOR >= 19
+       DemotePHIToStack(tmpPhi.at(i), f->begin()->getTerminator()->getIterator());
++#else
++      DemotePHIToStack(tmpPhi.at(i), f->begin()->getTerminator());
++#endif
+     }
+ 
+   } while (tmpReg.size() != 0 || tmpPhi.size() != 0);

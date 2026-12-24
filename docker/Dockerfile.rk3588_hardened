@@ -1,0 +1,113 @@
+# syntax=docker/dockerfile:1
+# Layered hardened RK3588 cross-compile image (Clang 18 + patched eshard/obfuscator-llvm).
+#
+# Usage:
+#   # Layered on top of existing ACR fat RK3588 sysroot image (CI/ECS):
+#   docker build -f docker/Dockerfile.rk3588_hardened \
+#     --build-arg BASE_RK3588_IMAGE=registry.cn-hangzhou.aliyuncs.com/.../robot_images:<existing-tag> \
+#     -t registry.cn-hangzhou.aliyuncs.com/.../robot_images:<new-hardened-tag> .
+#
+#   # Self-contained local smoke base (without RK3588 ROS sysroot):
+#   docker build -f docker/Dockerfile.rk3588_hardened \
+#     --build-arg BASE_RK3588_IMAGE=ubuntu:20.04 \
+#     -t rk3588-hardened-base:local .
+
+ARG BASE_RK3588_IMAGE=ubuntu:20.04
+FROM ${BASE_RK3588_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RK3588_WS=/opt/rk3588/cross_compile_ws
+ARG LLVM_MAJOR=18
+ARG LLVM_APT_VERSION=1:18.1.8-11~20.04.2
+ARG OBFUSCATOR_REPO=https://github.com/eshard/obfuscator-llvm.git
+ARG OBFUSCATOR_COMMIT=ad26aa21b90cc5c5118d32114b674d1455f54168
+
+USER root
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils-aarch64-linux-gnu \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    file \
+    g++-aarch64-linux-gnu \
+    gcc-aarch64-linux-gnu \
+    git \
+    gnupg \
+    libzstd-dev \
+    make \
+    pkg-config \
+    python3 \
+    rsync \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /usr/share/keyrings; \
+    curl -fsSL --tlsv1.2 --tls-max 1.2 --retry 5 --retry-delay 2 https://apt.llvm.org/llvm-snapshot.gpg.key \
+       | gpg --dearmor -o /usr/share/keyrings/apt-llvm-org.gpg; \
+    echo "deb [signed-by=/usr/share/keyrings/apt-llvm-org.gpg] https://apt.llvm.org/focal/ llvm-toolchain-focal-${LLVM_MAJOR} main" \
+       > /etc/apt/sources.list.d/llvm-${LLVM_MAJOR}.list; \
+    apt-get update && apt-get install -y --no-install-recommends \
+       clang-${LLVM_MAJOR}=${LLVM_APT_VERSION} \
+       lld-${LLVM_MAJOR}=${LLVM_APT_VERSION} \
+       llvm-${LLVM_MAJOR}=${LLVM_APT_VERSION} \
+       llvm-${LLVM_MAJOR}-dev=${LLVM_APT_VERSION}; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY docker/patches/eshard-obfuscator-llvm.patch /tmp/eshard-obfuscator-llvm.patch
+
+RUN set -eux; \
+    mkdir -p /opt/rk3588/obf /tmp/obf-src; \
+    git clone "${OBFUSCATOR_REPO}" /tmp/obf-src/obfuscator-llvm; \
+    git -C /tmp/obf-src/obfuscator-llvm checkout --detach "${OBFUSCATOR_COMMIT}"; \
+    git -C /tmp/obf-src/obfuscator-llvm apply --check /tmp/eshard-obfuscator-llvm.patch; \
+    git -C /tmp/obf-src/obfuscator-llvm apply /tmp/eshard-obfuscator-llvm.patch; \
+    cmake -S /tmp/obf-src/obfuscator-llvm -B /tmp/obf-src/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=clang-${LLVM_MAJOR} \
+      -DCMAKE_CXX_COMPILER=clang++-${LLVM_MAJOR} \
+      -DLLVM_DIR=/usr/lib/llvm-${LLVM_MAJOR}/lib/cmake/llvm; \
+    cmake --build /tmp/obf-src/build --target LLVMObfuscator -j"$(nproc)"; \
+    install -m 0755 /tmp/obf-src/build/libLLVMObfuscator.so /opt/rk3588/obf/libLLVMObfuscator.so; \
+    PLUGIN_SHA256="$(sha256sum /opt/rk3588/obf/libLLVMObfuscator.so | awk '{print $1}')"; \
+    PATCH_SHA256="$(sha256sum /tmp/eshard-obfuscator-llvm.patch | awk '{print $1}')"; \
+    CLANG_VER="$(clang++-${LLVM_MAJOR} --version | head -n 1)"; \
+    { \
+      printf "OBFUSCATOR_REPO='%s'\n" "${OBFUSCATOR_REPO}"; \
+      printf "OBFUSCATOR_COMMIT='%s'\n" "${OBFUSCATOR_COMMIT}"; \
+      printf "OBFUSCATOR_PATCH_SHA256='%s'\n" "${PATCH_SHA256}"; \
+      printf "OBFUSCATOR_PLUGIN_SHA256='%s'\n" "${PLUGIN_SHA256}"; \
+      printf "CLANG_MAJOR='%s'\n" "${LLVM_MAJOR}"; \
+      printf "CLANG_VERSION='%s'\n" "${CLANG_VER}"; \
+    } > /opt/rk3588/obf/manifest.env; \
+    rm -rf /tmp/obf-src /tmp/eshard-obfuscator-llvm.patch
+
+RUN mkdir -p "${RK3588_WS}/cmake" "${RK3588_WS}/script" \
+             "${RK3588_WS}/src" "${RK3588_WS}/build" "${RK3588_WS}/install" \
+             "${RK3588_WS}/prebuilt_locutils"
+
+COPY cmake/toolchain_clang_hardened.cmake "${RK3588_WS}/cmake/toolchain_clang_hardened.cmake"
+COPY script/harden_elf_binary.py "${RK3588_WS}/script/harden_elf_binary.py"
+COPY script/locutils_prebuilt.sh "${RK3588_WS}/script/locutils_prebuilt.sh"
+COPY script/compile.sh "${RK3588_WS}/script/compile.sh"
+COPY script/rk3588_image_build.sh "${RK3588_WS}/script/rk3588_image_build.sh"
+
+RUN chmod +x \
+      "${RK3588_WS}/script/harden_elf_binary.py" \
+      "${RK3588_WS}/script/locutils_prebuilt.sh" \
+      "${RK3588_WS}/script/compile.sh" \
+      "${RK3588_WS}/script/rk3588_image_build.sh" \
+    && ln -sf "${RK3588_WS}/script/rk3588_image_build.sh" /usr/local/bin/rk3588-cross-build \
+    && chmod -R a+rwx "${RK3588_WS}/src" "${RK3588_WS}/build" "${RK3588_WS}/install" "${RK3588_WS}/prebuilt_locutils"
+
+ENV RK3588_IMAGE_WORKSPACE=${RK3588_WS}
+ENV RK3588_WORKSPACE_DIR=${RK3588_WS}
+ENV RK3588_OBF_PLUGIN=/opt/rk3588/obf/libLLVMObfuscator.so
+ENV RK3588_OBF_MANIFEST=/opt/rk3588/obf/manifest.env
+ENV RK3588_HARDEN_ELF_SCRIPT=${RK3588_WS}/script/harden_elf_binary.py
+
+WORKDIR ${RK3588_WS}
+
+CMD ["/bin/bash"]

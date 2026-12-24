@@ -39,6 +39,13 @@ def main() -> None:
     require("git -C" in locutils_text, "LocUtils hash must prefer git tree hashing")
     require("locutils-config.cmake" in locutils_text, "restore must validate LocUtils CMake config")
     require("libLocUtils.so" in locutils_text, "restore must validate libLocUtils.so")
+    require("libLocUtils.a" in locutils_text, "restore must validate libLocUtils.a for hardened static mode")
+    require("LOCUTILS_COMPILER_PROFILE" in locutils_text, "manifest must record compiler profile")
+    require("LOCUTILS_STATIC_MODE" in locutils_text, "manifest must record static/shared mode")
+    require("LOCUTILS_OBFUSCATOR_SHA" in locutils_text, "manifest must record obfuscator plugin sha")
+    require("LOCUTILS_OBF_SEED" in locutils_text, "manifest must record obfuscator seed")
+    require("diff --cached" in locutils_text, "git tree hash must detect staged changes")
+    require("cache-key)" in locutils_text, "locutils_prebuilt.sh must expose a cache-key command")
     require("updateWaypoints.h" in locutils_text, "restore must validate generated service headers")
 
     require(
@@ -89,7 +96,73 @@ def main() -> None:
     ]:
         subprocess.run(["bash", "-n", str(REPO_ROOT / rel)], check=True)
 
-    print("[verify] prebuilt LocUtils fast path wiring ok")
+    hardened_dockerfile = REPO_ROOT / "docker/Dockerfile.rk3588_hardened"
+    hardened_toolchain = REPO_ROOT / "cmake/toolchain_clang_hardened.cmake"
+    harden_script = REPO_ROOT / "script/harden_elf_binary.py"
+    require(hardened_dockerfile.exists(), "docker/Dockerfile.rk3588_hardened must exist")
+    require(hardened_toolchain.exists(), "cmake/toolchain_clang_hardened.cmake must exist")
+    require(harden_script.exists(), "script/harden_elf_binary.py must exist")
+    toolchain_text = hardened_toolchain.read_text(encoding="utf-8")
+    require("-dumpfullversion" in toolchain_text and '"9.4.0"' in toolchain_text,
+            "toolchain_clang_hardened.cmake must strictly pin exact GCC 9.4.0 via -dumpfullversion")
+    subprocess.run(["python3", "-m", "py_compile", str(harden_script)], check=True)
+
+    # Unit-test fail-closed nested RTTI classification in harden_elf_binary.py.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("harden_elf_binary", str(harden_script))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    must_anonymize = [
+        ("_ZTS23RuntimeWsRequestHandler", "23RuntimeWsRequestHandler"),
+        ("_ZTS19MappingGlobalConfig", "19MappingGlobalConfig"),
+        ("_ZTSN10loc_detail8InternalE", "N10loc_detail8InternalE"),
+        ("_ZTS22ExtrinsicHandEyeFactor", "22ExtrinsicHandEyeFactor"),
+        ("_ZTS16CabTripLocalizer", "16CabTripLocalizer"),
+        ("_ZTS19FullNanoGicpBackend", "19FullNanoGicpBackend"),
+        ("_ZTSSt23_Sp_counted_ptr_inplaceI23RuntimeWsRequestHandlerSaIS0_ELN9__gnu_cxx12_Lock_policyE2EE",
+         "St23_Sp_counted_ptr_inplaceI23RuntimeWsRequestHandlerSaIS0_ELN9__gnu_cxx12_Lock_policyE2EE"),
+        ("_ZTSN8LocUtils15NdtRegistrationE", "N8LocUtils15NdtRegistrationE"),
+        ("_ZTSN12_GLOBAL__N_15StateE", "N12_GLOBAL__N_15StateE"),
+        # Nested external-wrapped internal shapes (Azhe P1-4 + Xiaojie P1-1)
+        ("_ZTSSt15_Sp_counted_ptrIPN8LocUtils15NdtRegistrationELN9__gnu_cxx12_Lock_policyE2EE",
+         "St15_Sp_counted_ptrIPN8LocUtils15NdtRegistrationELN9__gnu_cxx12_Lock_policyE2EE"),
+        ("_ZTSN5boost6detail17sp_counted_impl_pI22ExtrinsicHandEyeFactorEE",
+         "N5boost6detail17sp_counted_impl_pI22ExtrinsicHandEyeFactorEE"),
+        ("_ZTSN5boost6detail8function26void_function_obj_invoker1INS_3_bi6bind_tIvNS_4_mfi3mf1IvN8LocUtils15CloudSubscriberEiEENS3_5list2INS3_5valueIPS8_EENS_3argILi1EEEEEEEiEE",
+         "N5boost6detail8function26void_function_obj_invoker1INS_3_bi6bind_tIvNS_4_mfi3mf1IvN8LocUtils15CloudSubscriberEiEENS3_5list2INS3_5valueIPS8_EENS_3argILi1EEEEEEEiEE"),
+        ("_ZTSN5boost3_bi6bind_tIvNS_4_mfi3mf0Iv15LioMatchingFlowEENS0_5list1INS0_5valueIPS4_EEEEEE",
+         "N5boost3_bi6bind_tIvNS_4_mfi3mf0Iv15LioMatchingFlowEENS0_5list1INS0_5valueIPS4_EEEEEE"),
+        ("_ZTSN3ros27SubscriptionCallbackHelperTIRKN5boost10shared_ptrIKN8LocUtils10LidarFrameEEEvEE",
+         "N3ros27SubscriptionCallbackHelperTIRKN5boost10shared_ptrIKN8LocUtils10LidarFrameEEEvEE"),
+        ("_ZTSN3pcl10PointCloudIN8LocUtils13FullPointTypeEEE",
+         "N3pcl10PointCloudIN8LocUtils13FullPointTypeEEE"),
+        ("_ZTSSt10shared_ptrI23RuntimeWsRequestHandlerE",
+         "St10shared_ptrI23RuntimeWsRequestHandlerE"),
+    ]
+    for sym, zts in must_anonymize:
+        require(mod.is_internal_rtti(sym, zts), f"must anonymize internal RTTI: {zts}")
+
+    must_preserve = [
+        ("_ZTSSt13runtime_error", "St13runtime_error"),
+        ("_ZTSSt9exception", "St9exception"),
+        ("_ZTSN4YAML9ExceptionE", "N4YAML9ExceptionE"),
+        ("_ZTSN4Poco9ExceptionE", "N4Poco9ExceptionE"),
+        ("_ZTSN5boost6system12system_errorE", "N5boost6system12system_errorE"),
+        ("_ZTSN3ros9ExceptionE", "N3ros9ExceptionE"),
+        ("_ZTSN5gtsam21ValuesKeyDoesNotExistE", "N5gtsam21ValuesKeyDoesNotExistE"),
+        ("_ZTSN3pcl10PointCloudINS_9PointXYZIEEE", "N3pcl10PointCloudINS_9PointXYZIEEE"),
+        ("_ZTSN3pcl10PointCloudINS_8PointXYZEEE", "N3pcl10PointCloudINS_8PointXYZEEE"),
+        ("_ZTSN8std_srvs7TriggerE", "N8std_srvs7TriggerE"),
+        ("_ZTSN15message_filters10SubscriberIN11sensor_msgs12PointCloud2_ISaIvEEEEE",
+         "N15message_filters10SubscriberIN11sensor_msgs12PointCloud2_ISaIvEEEEE"),
+        ("_ZTSPKc", "PKc"),
+    ]
+    for sym, zts in must_preserve:
+        require(not mod.is_internal_rtti(sym, zts), f"must preserve external RTTI: {zts}")
+
+    print("[verify] prebuilt LocUtils fast path, hardened toolchain & fail-closed nested RTTI wiring ok")
 
 
 if __name__ == "__main__":
