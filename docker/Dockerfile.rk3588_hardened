@@ -84,6 +84,10 @@ RUN set -eux; \
     } > /opt/rk3588/obf/manifest.env; \
     rm -rf /tmp/obf-src /tmp/eshard-obfuscator-llvm.patch
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    qemu-user-static \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN mkdir -p "${RK3588_WS}/cmake" "${RK3588_WS}/script" \
              "${RK3588_WS}/src" "${RK3588_WS}/build" "${RK3588_WS}/install" \
              "${RK3588_WS}/prebuilt_locutils"
@@ -93,12 +97,14 @@ COPY script/harden_elf_binary.py "${RK3588_WS}/script/harden_elf_binary.py"
 COPY script/locutils_prebuilt.sh "${RK3588_WS}/script/locutils_prebuilt.sh"
 COPY script/compile.sh "${RK3588_WS}/script/compile.sh"
 COPY script/rk3588_image_build.sh "${RK3588_WS}/script/rk3588_image_build.sh"
+COPY script/smoke_test_hardened_qemu.sh "${RK3588_WS}/script/smoke_test_hardened_qemu.sh"
 
 RUN chmod +x \
       "${RK3588_WS}/script/harden_elf_binary.py" \
       "${RK3588_WS}/script/locutils_prebuilt.sh" \
       "${RK3588_WS}/script/compile.sh" \
       "${RK3588_WS}/script/rk3588_image_build.sh" \
+      "${RK3588_WS}/script/smoke_test_hardened_qemu.sh" \
     && ln -sf "${RK3588_WS}/script/rk3588_image_build.sh" /usr/local/bin/rk3588-cross-build \
     && chmod -R a+rwx "${RK3588_WS}/src" "${RK3588_WS}/build" "${RK3588_WS}/install" "${RK3588_WS}/prebuilt_locutils"
 

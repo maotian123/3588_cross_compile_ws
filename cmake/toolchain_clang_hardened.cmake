@@ -124,8 +124,14 @@ endif()
 # resource dir (otherwise GCC's <arm_neon.h>/<stddef.h>/<stdarg.h> shadow Clang 18's
 # builtins and fail on __Float16x4_t). Use -idirafter only so Clang builtins and
 # sysroot headers always win while GCC's <omp.h> remains discoverable for find_package(OpenMP).
+#
+# Define -DPOCO_HAVE_GCC_ATOMICS so Ubuntu 20.04 Poco 1.9.2 <Poco/AtomicCounter.h>
+# matches GCC 9's 4-byte lock-free int ABI in libPocoFoundation.so.62: Clang 18
+# reports __GNUC__=4, __GNUC_MINOR__=2 on aarch64 (not x86_64/i386), which fails
+# both #elif guards in AtomicCounter.h:36-42 and silently falls back to a 56-byte
+# FastMutex struct, causing mutex deadlock/corruption across DSO boundaries.
 set(_RK3588_COMMON_FLAGS
-    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -D_GNU_SOURCE -idirafter ${_RK3588_GCC_CROSS_INC_DIR}"
+    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -D_GNU_SOURCE -DPOCO_HAVE_GCC_ATOMICS -idirafter ${_RK3588_GCC_CROSS_INC_DIR}"
 )
 
 set(CMAKE_C_FLAGS
