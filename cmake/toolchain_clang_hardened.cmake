@@ -147,12 +147,30 @@ foreach(_flag_var CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHA
     endif()
 endforeach()
 
-# Use GNU aarch64-linux-gnu-ld with sysroot rpath-link, explicit --enable-new-dtags
-# (DT_RUNPATH, never DT_RPATH), -fno-lto (safe mixed GCC-9 OpenMP + Clang-18 linking),
-# and NO --allow-shlib-undefined so missing symbols fail closed at link time.
+# Use GNU aarch64-linux-gnu-ld with full sysroot -rpath-link (strictly link-time
+# search; never emits DT_RPATH or alters DT_RUNPATH=$ORIGIN/../libs), explicit
+# --enable-new-dtags, -fno-lto (safe mixed GCC-9 OpenMP + Clang-18 linking), and
+# --allow-shlib-undefined (matching cmake/toolchain.cmake because sysroot_base omits
+# transitive runtime-only board DSOs such as libapr-1.so.0 needed by liblog4cxx.so;
+# all direct symbols in our objects and static archives still fail closed on link).
+set(_RK3588_EXTRA_RPATH_LINK "")
+foreach(_sub_dir
+        "${_SYSROOT_LIB}/blas"
+        "${_SYSROOT_LIB}/lapack"
+        "${_SYSROOT_LIB}/hdf5/serial"
+        "${_SYSROOT_LIB}/openmpi/lib"
+        "${_SYSROOT_LIB}/mesa"
+        "${CMAKE_SYSROOT}/lib")
+    if(EXISTS "${_sub_dir}")
+        string(APPEND _RK3588_EXTRA_RPATH_LINK ",-rpath-link,${_sub_dir}")
+    endif()
+endforeach()
+
 set(_RK3588_BASE_LINK_FLAGS
-    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -stdlib=libstdc++ -B/usr/aarch64-linux-gnu/bin -L${_RK3588_GCC_CROSS_LIB_DIR} -L${_SYSROOT_LIB} -L${_SYSROOT_BASE_LIB} -L${_USR_LIB} -L${_LOCAL_LIB} -L${_ROS_LIB} -L${_INSTALL_LIB} -Wl,--enable-new-dtags,-rpath-link,${_INSTALL_LIB},-rpath-link,${_SYSROOT_LIB},-rpath-link,${_SYSROOT_BASE_LIB},-rpath-link,${_USR_LIB},-rpath-link,${_LOCAL_LIB},-rpath-link,${_ROS_LIB}"
+    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -stdlib=libstdc++ -B/usr/aarch64-linux-gnu/bin -L${_RK3588_GCC_CROSS_LIB_DIR} -L${_SYSROOT_LIB} -L${_SYSROOT_BASE_LIB} -L${_USR_LIB} -L${_LOCAL_LIB} -L${_ROS_LIB} -L${_INSTALL_LIB} -Wl,--enable-new-dtags,--allow-shlib-undefined,-rpath-link,${_INSTALL_LIB},-rpath-link,${_SYSROOT_LIB},-rpath-link,${_SYSROOT_BASE_LIB},-rpath-link,${_USR_LIB},-rpath-link,${_LOCAL_LIB},-rpath-link,${_ROS_LIB}${_RK3588_EXTRA_RPATH_LINK}"
 )
+set(CMAKE_EXE_LINKER_FLAGS_INIT "${_RK3588_BASE_LINK_FLAGS}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_RK3588_BASE_LINK_FLAGS}")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${_RK3588_BASE_LINK_FLAGS}" CACHE STRING "" FORCE)
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${_RK3588_BASE_LINK_FLAGS}" CACHE STRING "" FORCE)
 
