@@ -71,6 +71,7 @@ aarch64-linux-gnu-g++ -std=c++17 -O2 -D_GLIBCXX_USE_CXX11_ABI=1 -fPIC -shared \
 echo "=== [2/5] Prepare Tier-A (str-only + GCC-9 OpenMP) and Tier-B (obfuscated) OBJECT-lib CMake project ==="
 cat > "$WORK_DIR/src/tier_a_hot.cpp" <<'EOF'
 #include <algorithm>
+#include <arm_neon.h>
 #include <cstdint>
 #include <execution>
 #include <numeric>
@@ -79,6 +80,19 @@ cat > "$WORK_DIR/src/tier_a_hot.cpp" <<'EOF'
 namespace hot_kernel {
 
 int64_t run_openmp_gomp_kernel(int n);
+
+// Verify Clang 18 resolves its own builtin <arm_neon.h> (not GCC 9's arm_neon.h).
+__attribute__((noinline))
+float run_arm_neon_vaddq_probe() {
+    const float a_arr[4] = {1.5f, 2.5f, 3.5f, 4.5f};
+    const float b_arr[4] = {0.5f, 1.5f, 2.5f, 3.5f};
+    float32x4_t va = vld1q_f32(a_arr);
+    float32x4_t vb = vld1q_f32(b_arr);
+    float32x4_t vc = vaddq_f32(va, vb);
+    float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    vst1q_f32(out, vc);
+    return out[0] + out[1] + out[2] + out[3];
+}
 
 // Tier-A hot-loop function: must have ZERO flattening/substitution,
 // while still protecting string literals via priority-101 -obf-str.
@@ -261,6 +275,7 @@ cat > "$WORK_DIR/src/main.cpp" <<'EOF'
 
 namespace hot_kernel {
 const char* tier_a_canary();
+float run_arm_neon_vaddq_probe();
 int64_t run_pstl_and_openmp_kernel(int n);
 }
 
@@ -302,6 +317,8 @@ int main() {
     const char* canary = LocUtils::get_runtime_canary();
     const char* tier_a_tok = hot_kernel::tier_a_canary();
     const bool f_ok = verify_shared_struct_cross_tu();
+    const float neon_sum = hot_kernel::run_arm_neon_vaddq_probe();
+    const bool h_ok = (neon_sum == 20.0f);
 
     std::cout << "PROBE_A_GCC_TO_CLANG_EXC=" << (a1 ? "PASS" : "FAIL") << "\n";
     std::cout << "PROBE_A_CLANG_TO_GCC_EXC=" << (a2 ? "PASS" : "FAIL") << "\n";
@@ -312,8 +329,9 @@ int main() {
     std::cout << "PROBE_E_OBF_SM=" << sm << " CANARY=" << canary << "\n";
     std::cout << "PROBE_F_SHARED_STRUCT_DUAL=" << (f_ok ? "PASS" : "FAIL") << "\n";
     std::cout << "PROBE_G_TIER_A_STR=" << tier_a_tok << "\n";
+    std::cout << "PROBE_H_ARM_NEON=" << (h_ok ? "PASS" : "FAIL") << " (" << neon_sum << ")\n";
 
-    const bool ok = a1 && a2 && b1 && b2 && d_ok && f_ok &&
+    const bool ok = a1 && a2 && b1 && b2 && d_ok && f_ok && h_ok &&
                     sm == 11 &&
                     c_str == "CANARY_STATIC_INIT_SECRET_TOKEN_98765" &&
                     std::strcmp(canary, "CANARY_RUNTIME_OBF_TOKEN_XYZ_1511") == 0 &&
@@ -539,5 +557,6 @@ grep -qx "PROBE_D_TBB_PSTL_AND_GOMP=PASS (164224)" <<< "$QEMU_OUT"
 grep -qx "PROBE_E_OBF_SM=11 CANARY=CANARY_RUNTIME_OBF_TOKEN_XYZ_1511" <<< "$QEMU_OUT"
 grep -qx "PROBE_F_SHARED_STRUCT_DUAL=PASS" <<< "$QEMU_OUT"
 grep -qx "PROBE_G_TIER_A_STR=CANARY_TIER_A_STR_ONLY_1511" <<< "$QEMU_OUT"
+grep -qx "PROBE_H_ARM_NEON=PASS (20)" <<< "$QEMU_OUT"
 
-echo "=== ALL 7 QEMU AARCH64 PROBES PASSED ==="
+echo "=== ALL 8 QEMU AARCH64 PROBES PASSED ==="

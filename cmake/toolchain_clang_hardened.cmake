@@ -120,8 +120,12 @@ if(EXISTS "${_RK3588_LIBSTDCXX_INC_DIR}/backward")
     string(APPEND _RK3588_CXX_STDLIB_INC " -isystem ${_RK3588_LIBSTDCXX_INC_DIR}/backward")
 endif()
 
+# Never expose GCC compiler-internal headers via -isystem before Clang 18's builtin
+# resource dir (otherwise GCC's <arm_neon.h>/<stddef.h>/<stdarg.h> shadow Clang 18's
+# builtins and fail on __Float16x4_t). Use -idirafter only so Clang builtins and
+# sysroot headers always win while GCC's <omp.h> remains discoverable for find_package(OpenMP).
 set(_RK3588_COMMON_FLAGS
-    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -D_GNU_SOURCE -isystem ${_RK3588_GCC_CROSS_INC_DIR}"
+    "--target=aarch64-linux-gnu --sysroot=${CMAKE_SYSROOT} --gcc-toolchain=/usr -fno-lto -D_GNU_SOURCE -idirafter ${_RK3588_GCC_CROSS_INC_DIR}"
 )
 
 set(CMAKE_C_FLAGS

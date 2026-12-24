@@ -105,6 +105,8 @@ def main() -> None:
     toolchain_text = hardened_toolchain.read_text(encoding="utf-8")
     require("-dumpfullversion" in toolchain_text and '"9.4.0"' in toolchain_text,
             "toolchain_clang_hardened.cmake must strictly pin exact GCC 9.4.0 via -dumpfullversion")
+    require("-isystem ${_RK3588_GCC_CROSS_INC_DIR}" not in toolchain_text and "-idirafter ${_RK3588_GCC_CROSS_INC_DIR}" in toolchain_text,
+            "toolchain_clang_hardened.cmake must use -idirafter (never -isystem) for GCC cross include dir so Clang 18 builtin arm_neon.h wins")
     subprocess.run(["python3", "-m", "py_compile", str(harden_script)], check=True)
 
     # Unit-test fail-closed nested RTTI classification in harden_elf_binary.py.
