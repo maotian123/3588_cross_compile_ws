@@ -81,6 +81,12 @@ namespace hot_kernel {
 
 int64_t run_openmp_gomp_kernel(int n);
 
+// Verify Boost 1.71 mpl/integral_wrapper.hpp compatibility under Clang 18 (-Wno-enum-constexpr-conversion).
+enum BoostMplCompatEnum { kCompatMin = 0, kCompatMax = 3 };
+constexpr BoostMplCompatEnum kCompatNeg = static_cast<BoostMplCompatEnum>(-1);
+constexpr BoostMplCompatEnum kCompatOver = static_cast<BoostMplCompatEnum>(4);
+static_assert(kCompatNeg != kCompatOver, "Boost 1.71 enum constexpr compat check");
+
 // Verify Clang 18 resolves its own builtin <arm_neon.h> (not GCC 9's arm_neon.h).
 __attribute__((noinline))
 float run_arm_neon_vaddq_probe() {
