@@ -211,16 +211,17 @@ index 946d489..156e77c 100644
  }
  } // namespace llvm
 diff --git a/bogus/BogusControlFlow.cpp b/bogus/BogusControlFlow.cpp
-index 68c7552..3eef8f3 100644
+index 68c7552..c8ac436 100644
 --- a/bogus/BogusControlFlow.cpp
 +++ b/bogus/BogusControlFlow.cpp
-@@ -180,6 +180,23 @@ void BogusControlFlow::bogus(Function &F) {
+@@ -180,6 +180,24 @@ void BogusControlFlow::bogus(Function &F) {
    NumTimesOnFunctions = ObfTimes;
    int NumObfTimes = ObfTimes;
  
-+  // Skip functions containing C++ exception handling, indirect branches, or
-+  // special linkage/attributes so EH tables and unwind metadata remain intact.
-+  if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked)) {
++  // Skip functions containing C++ exception handling, indirect branches,
++  // third-party templates, or special linkage/attributes.
++  if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) ||
++      isThirdPartyTemplateFunction(F.getName())) {
 +    return;
 +  }
 +  for (const BasicBlock &BB : F) {
@@ -238,7 +239,7 @@ index 68c7552..3eef8f3 100644
    // Real begining of the pass
    // Loop for the number of time we run the pass on the function
    do {
-@@ -308,7 +325,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
+@@ -308,7 +326,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
    // The always true condition. End of the first block
    Twine *var4 = new Twine("condition");
    FCmpInst *condition =
@@ -247,7 +248,7 @@ index 68c7552..3eef8f3 100644
    DEBUG_WITH_TYPE("gen", errs() << "bcf: Always true condition created\n");
  
    // Jump to the original basic block if the condition is true or
-@@ -344,7 +361,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
+@@ -344,7 +362,7 @@ void BogusControlFlow::addBogusFlow(BasicBlock *basicBlock, Function &F) {
    // We add at the end a new always true condition
    Twine *var6 = new Twine("condition2");
    FCmpInst *condition2 =
@@ -256,7 +257,7 @@ index 68c7552..3eef8f3 100644
    BranchInst::Create(originalBBpart2, alteredBB, (Value *)condition2,
                       originalBB);
    DEBUG_WITH_TYPE("gen", errs()
-@@ -587,10 +604,10 @@ bool BogusControlFlow::doF(Module &M) {
+@@ -587,10 +605,10 @@ bool BogusControlFlow::doF(Module &M) {
  
    GlobalVariable *x =
        new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false,
@@ -269,7 +270,7 @@ index 68c7552..3eef8f3 100644
  
    std::vector<Instruction *> toEdit, toDelete;
    BinaryOperator *op, *op1 = NULL;
-@@ -603,9 +620,7 @@ bool BogusControlFlow::doF(Module &M) {
+@@ -603,9 +621,7 @@ bool BogusControlFlow::doF(Module &M) {
        Instruction *tbb = fi->getTerminator();
        if (auto *br = dyn_cast<BranchInst>(tbb)) {
          if (br->isConditional()) {
@@ -281,7 +282,7 @@ index 68c7552..3eef8f3 100644
                DEBUG_WITH_TYPE("gen",
                                errs() << "bcf: an always true predicate !\n");
 diff --git a/flattening/Flattening.cpp b/flattening/Flattening.cpp
-index 01a0222..877cc04 100644
+index 01a0222..31a88b3 100644
 --- a/flattening/Flattening.cpp
 +++ b/flattening/Flattening.cpp
 @@ -27,6 +27,8 @@
@@ -302,19 +303,20 @@ index 01a0222..877cc04 100644
  bool Flattening::flatten(Function *f) {
    std::vector<BasicBlock *> origBB;
    BasicBlock *loopEntry;
-@@ -54,7 +58,10 @@ bool Flattening::flatten(Function *f) {
+@@ -54,7 +58,11 @@ bool Flattening::flatten(Function *f) {
    lower->runOnFunction(*f);
  #endif
  
 -  // Save all original BB
-+  // Save all original BB; skip functions with C++ EH or indirect branches.
-+  if (f->isDeclaration() || f->hasFnAttribute(Attribute::Naked)) {
++  // Save all original BB; skip declarations, third-party templates, C++ EH, or indirect branches.
++  if (f->isDeclaration() || f->hasFnAttribute(Attribute::Naked) ||
++      isThirdPartyTemplateFunction(f->getName())) {
 +    return false;
 +  }
    for (Function::iterator i = f->begin(); i != f->end(); ++i) {
      BasicBlock *tmp = &*i;
      if (tmp->isEHPad() || tmp->isLandingPad()) {
-@@ -63,7 +70,10 @@ bool Flattening::flatten(Function *f) {
+@@ -63,7 +71,10 @@ bool Flattening::flatten(Function *f) {
      origBB.push_back(tmp);
  
      BasicBlock *bb = &*i;
@@ -326,7 +328,7 @@ index 01a0222..877cc04 100644
        return false;
      }
    }
-@@ -93,6 +103,11 @@ bool Flattening::flatten(Function *f) {
+@@ -93,6 +104,11 @@ bool Flattening::flatten(Function *f) {
        --i;
      }
  
@@ -338,7 +340,7 @@ index 01a0222..877cc04 100644
      BasicBlock *tmpBB = insert->splitBasicBlock(i, "first");
      origBB.insert(origBB.begin(), tmpBB);
    }
-@@ -232,6 +247,9 @@ bool Flattening::runFlattening(Function &F) {
+@@ -232,6 +248,9 @@ bool Flattening::runFlattening(Function &F) {
    if (toObfuscate(true, tmp, "fla")) {
      if (flatten(tmp)) {
        ++Flattened;
@@ -349,10 +351,16 @@ index 01a0222..877cc04 100644
      }
    }
 diff --git a/split/SplitBasicBlocks.cpp b/split/SplitBasicBlocks.cpp
-index 5ded046..caf2541 100644
+index 5ded046..08cab79 100644
 --- a/split/SplitBasicBlocks.cpp
 +++ b/split/SplitBasicBlocks.cpp
-@@ -83,8 +83,16 @@ void SplitBasicBlock::split(Function *f) {
+@@ -80,11 +80,22 @@ bool SplitBasicBlock::runSplitBasicBlock(Function &F) {
+ SplitBasicBlockPass::SplitBasicBlockPass() { this->flag = true; }
+ 
+ void SplitBasicBlock::split(Function *f) {
++  if (f->isDeclaration() || isThirdPartyTemplateFunction(f->getName())) {
++    return;
++  }
    std::vector<BasicBlock *> origBB;
    int splitN = SplitNum;
  
@@ -867,7 +875,7 @@ index d244866..64acdf0 100644
 +
  } // namespace llvm
 diff --git a/substitution/Substitution.cpp b/substitution/Substitution.cpp
-index d9e98f1..e3e99cb 100644
+index d9e98f1..3034cf9 100644
 --- a/substitution/Substitution.cpp
 +++ b/substitution/Substitution.cpp
 @@ -24,6 +24,8 @@
@@ -879,7 +887,17 @@ index d9e98f1..e3e99cb 100644
  #define DEBUG_TYPE "substitution"
  
  static cl::opt<int>
-@@ -110,6 +112,9 @@ bool Substitution::runSubstitution(Function &F) {
+@@ -100,6 +102,9 @@ bool LegacySubstitution::runOnFunction(Function &F) {
+ }
+ 
+ bool Substitution::runSubstitution(Function &F) {
++  if (F.isDeclaration() || isThirdPartyTemplateFunction(F.getName())) {
++    return false;
++  }
+   // Check if the percentage is correct
+   if (ObfTimes <= 0) {
+     errs() << "Substitution application number -sub_loop=x must be x > 0";
+@@ -110,6 +115,9 @@ bool Substitution::runSubstitution(Function &F) {
    // Do we obfuscate
    if (toObfuscate(flag, tmp, "sub")) {
      substitute(tmp);
@@ -890,7 +908,7 @@ index d9e98f1..e3e99cb 100644
    }
  
 diff --git a/utils/Utils.cpp b/utils/Utils.cpp
-index 38e68af..72c0ffe 100644
+index 38e68af..4e4afba 100644
 --- a/utils/Utils.cpp
 +++ b/utils/Utils.cpp
 @@ -50,7 +50,11 @@ void fixStack(Function *f) {
@@ -905,3 +923,66 @@ index 38e68af..72c0ffe 100644
      }
  
    } while (tmpReg.size() != 0 || tmpPhi.size() != 0);
+@@ -100,6 +104,30 @@ std::string readAnnotate(Function *f) {
+   return annotation;
+ }
+ 
++bool isThirdPartyTemplateFunction(StringRef name) {
++  static constexpr const char *kThirdPartyPrefixes[] = {
++      "_ZN5Eigen",     "_ZNK5Eigen",
++      "_ZNSt",         "_ZNKSt",         "_ZSt",
++      "_ZN9__gnu_cxx", "_ZNK9__gnu_cxx",
++      "_ZN5boost",     "_ZNK5boost",
++      "_ZN3pcl",       "_ZNK3pcl",
++      "_ZN3ros",       "_ZNK3ros",
++      "_ZN5gtsam",     "_ZNK5gtsam",
++      "_ZN2cv",        "_ZNK2cv",
++      "_ZN4Poco",      "_ZNK4Poco",
++      "_ZN4YAML",      "_ZNK4YAML",
++      "_ZN3tbb",       "_ZNK3tbb",
++      "_ZN6Sophus",    "_ZNK6Sophus",
++      "_ZN6google",    "_ZNK6google",
++  };
++  for (const char *prefix : kThirdPartyPrefixes) {
++    if (name.starts_with(prefix)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool toObfuscate(bool flag, Function *f, std::string attribute) {
+   std::string attr = attribute;
+   std::string attrNo = "no" + attr;
+@@ -109,6 +137,11 @@ bool toObfuscate(bool flag, Function *f, std::string attribute) {
+     return false;
+   }
+ 
++  // Skip third-party library template instantiations (zero IP value, high compile/runtime cost)
++  if (isThirdPartyTemplateFunction(f->getName())) {
++    return false;
++  }
++
+   // Check external linkage
+   if (f->hasAvailableExternallyLinkage() != 0) {
+     return false;
+diff --git a/utils/Utils.h b/utils/Utils.h
+index 06e5e97..569c132 100644
+--- a/utils/Utils.h
++++ b/utils/Utils.h
+@@ -1,6 +1,7 @@
+ #ifndef __UTILS_OBF__
+ #define __UTILS_OBF__
+ 
++#include "llvm/ADT/StringRef.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/Transforms/Utils/Local.h" // For DemoteRegToStack and DemotePHIToStack
+@@ -9,6 +10,7 @@
+ namespace llvm {
+ void fixStack(Function *f);
+ std::string readAnnotate(Function *f);
++bool isThirdPartyTemplateFunction(StringRef name);
+ bool toObfuscate(bool flag, Function *f, std::string attribute);
+ } // namespace llvm
+ 

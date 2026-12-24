@@ -133,10 +133,10 @@ set(CMAKE_C_FLAGS
     CACHE STRING "" FORCE
 )
 set(CMAKE_CXX_FLAGS_INIT
-    "-Wno-enum-constexpr-conversion"
+    "-Wno-enum-constexpr-conversion -Wno-c++11-narrowing"
 )
 set(CMAKE_CXX_FLAGS
-    "${CMAKE_CXX_FLAGS} ${_RK3588_COMMON_FLAGS} -stdlib=libstdc++ -D_GLIBCXX_USE_CXX11_ABI=1 -DBOOST_THREAD_POSIX -Wno-enum-constexpr-conversion ${_RK3588_CXX_STDLIB_INC}"
+    "${CMAKE_CXX_FLAGS} ${_RK3588_COMMON_FLAGS} -stdlib=libstdc++ -D_GLIBCXX_USE_CXX11_ABI=1 -DBOOST_THREAD_POSIX -Wno-enum-constexpr-conversion -Wno-c++11-narrowing ${_RK3588_CXX_STDLIB_INC}"
     CACHE STRING "" FORCE
 )
 

@@ -516,7 +516,13 @@ assert m_tb is not None, f"Missing tier_b_business.cpp string-encryption pass lo
 assert int(m_tb.group(1)) >= 8, f"Expected >=8 encrypted strings in tier_b_business.cpp (including all 4 dual ConstantStruct fields), got {m_tb.group(1)}"
 assert "pass=flattening" in pass_log, "Missing flattening pass log"
 assert "pass=substitution" in pass_log, "Missing substitution pass log"
-print(f"[OK] build_pass.log: Tier-A ran str(priority=101) ONLY; Tier-B ran str(encrypted={m_tb.group(1)}, all 4 ConstantStruct fields included)+sub+fla")
+assert "_ZN8LocUtils20tier_b_state_machineEi pass=flattening" in pass_log, "LocUtils::tier_b_state_machine must be flattened"
+assert "_ZN8LocUtils20tier_b_state_machineEi pass=substitution" in pass_log, "LocUtils::tier_b_state_machine must be substituted"
+for line in pass_log.splitlines():
+    if "[obf-pass] func=" in line:
+        for tp in ("func=_ZNSt", "func=_ZNKSt", "func=_ZSt", "func=_ZN5Eigen", "func=_ZNK5Eigen"):
+            assert tp not in line, f"Third-party template function should have been skipped from CFG obf: {line}"
+print(f"[OK] build_pass.log: Tier-A ran str(priority=101) ONLY; Tier-B ran str(encrypted={m_tb.group(1)}, all 4 ConstantStruct fields included)+sub+fla on internal funcs (0 third-party STL/Eigen CFG obf)")
 
 bin_path = work / "stage/bin/hardened_probe_bin"
 dyn = subprocess.check_output(["readelf", "-d", str(bin_path)], text=True)
